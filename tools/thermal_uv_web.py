@@ -54,6 +54,18 @@ def parse_args() -> argparse.Namespace:
         default="auto",
         help="Preview renderer backend: auto tries pyrender/OpenGL first, then falls back to CPU",
     )
+    parser.add_argument(
+        "--bake-backend",
+        choices=["auto", "cpu", "torch-cuda"],
+        default="auto",
+        help="UV bake backend used when saving a frame: auto prefers PyTorch CUDA on NVIDIA, then falls back to CPU",
+    )
+    parser.add_argument(
+        "--bake-max-pairs",
+        type=int,
+        default=4000000,
+        help="Maximum ray-triangle pairs per CUDA batch when using torch-cuda bake",
+    )
     parser.add_argument("--ray-step", type=int, default=2)
     parser.add_argument("--max-rays", type=int, default=120000)
     parser.add_argument("--write-opacity", type=float, default=1.0)
@@ -546,6 +558,8 @@ class DatasetCanvasService:
             pose=pose,
             source_rgb=source_rgb,
             source_temp=source_temp,
+            bake_backend=str(self.args.bake_backend),
+            bake_max_pairs=int(self.args.bake_max_pairs),
             ray_step=int(self.args.ray_step),
             max_rays=(None if self.args.max_rays <= 0 else int(self.args.max_rays)),
             write_opacity=float(self.args.write_opacity),
@@ -560,10 +574,16 @@ class DatasetCanvasService:
         return {
             "message": (
                 f"Saved {obj.display_name} / {view.name} / {stem} "
-                f"(coverage={baked['coverage_ratio']:.5f})"
+                f"(coverage={baked['coverage_ratio']:.5f}, "
+                f"bake={str(baked['stats'].get('bake_backend', 'cpu')).upper()}, "
+                f"intersection={float(baked['stats'].get('intersection_ms', 0.0)):.1f} ms, "
+                f"total={float(baked['stats'].get('total_bake_ms', 0.0)):.1f} ms)"
             ),
             "coverage_ratio": baked["coverage_ratio"],
             "saved_frames": count_saved_object_frames(obj),
+            "bake_backend": baked["stats"].get("bake_backend", "cpu"),
+            "intersection_ms": baked["stats"].get("intersection_ms"),
+            "total_bake_ms": baked["stats"].get("total_bake_ms"),
         }
 
     def finalize_object(self, object_id: str) -> dict:

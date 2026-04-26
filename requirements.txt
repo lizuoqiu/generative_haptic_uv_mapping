@@ -5,3 +5,6 @@ Flask>=3.0
 pygltflib>=1.16
 pyglet<2
 pyrender>=0.1.45
+# Optional Windows/NVIDIA acceleration:
+# install a CUDA-enabled PyTorch build separately via
+# https://docs.pytorch.org/get-started/locally/

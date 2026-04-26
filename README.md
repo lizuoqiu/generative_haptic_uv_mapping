@@ -55,6 +55,49 @@ python3 -m pip install -r requirements.txt
 
 当前网页预览会优先尝试 `pyrender` 的 OpenGL 路径来加速 `Mesh Preview`。如果本机 OpenGL 环境不可用，工具会自动回退到 CPU 预览。
 
+### 2.1 Windows + NVIDIA 可选加速
+
+如果你最终会部署到 Windows + NVIDIA 显卡机器，并且希望：
+
+- 网页预览更快
+- 保存时的 `ray bake` 也尽量走 GPU
+
+那么建议额外安装带 CUDA 的 PyTorch。
+
+这个项目不会把 `torch` 写进默认 `requirements.txt`，因为：
+
+- Windows / Linux / macOS 的安装方式不同
+- NVIDIA CUDA 版本需要和目标机器匹配
+- PyTorch 官方本身也建议按操作系统和 CUDA 版本选择安装命令
+
+推荐直接按 PyTorch 官方安装页选择：
+
+- OS: `Windows`
+- Package: `Pip`
+- Compute Platform: 选择适合目标机器的 CUDA 版本
+
+官方页面：
+
+- https://docs.pytorch.org/get-started/locally/
+
+PyTorch 官方文档说明了：
+
+- Windows 下支持用 `pip` 安装 PyTorch
+- 有 CUDA-capable system 时，应选择适合机器的 CUDA 版本
+- 可以用 `torch.cuda.is_available()` 验证 CUDA 是否已经可用
+
+安装完成后，建议验证：
+
+```bash
+python3 - <<'PY'
+import torch
+print(torch.__version__)
+print(torch.cuda.is_available())
+PY
+```
+
+如果最后一行输出 `True`，这个项目的 `torch-cuda` bake 后端才会生效。
+
 ### 3. 验证环境是否正常
 
 在项目根目录执行：
@@ -167,6 +210,29 @@ python3 tools/thermal_uv_tools.py serve-web-ui \
   强制使用 `pyrender` 预览；如果本机 OpenGL 不可用会直接报错
 - `cpu`
   始终使用当前的 CPU 预览路径
+
+如果你还想控制保存时的 UV bake 后端，可以再加：
+
+```bash
+--bake-backend auto
+```
+
+可选值：
+
+- `auto`
+  如果检测到 PyTorch CUDA 可用，就优先用 GPU 做 ray bake；否则回退到 CPU
+- `torch-cuda`
+  强制使用 PyTorch CUDA bake；如果没有装好 CUDA 版 PyTorch，会直接报错
+- `cpu`
+  始终使用当前 CPU bake 路径
+
+如果模型面数比较多，或你发现 GPU 显存压力较大，可以再调：
+
+```bash
+--bake-max-pairs 4000000
+```
+
+这个值表示每个 CUDA batch 里最多处理多少个 `ray-triangle pairs`。值越大，通常越快，但显存占用也越高。
 
 如果你只想看某一类物体，可以加：
 
@@ -321,7 +387,14 @@ http://127.0.0.1:8501
 但要注意：
 
 - 预览加速的是网页里的 `Mesh Preview`
-- 点击保存时的 mesh 射线投射和最终 UV 合成，当前仍然主要是 CPU 计算
+- 默认情况下，点击保存时的 mesh 射线投射仍然可能走 CPU
+- 如果你装了 CUDA 版 PyTorch，并使用 `--bake-backend auto` 或 `--bake-backend torch-cuda`，保存时的 ray bake 会优先尝试 GPU
+- 最终 `Finalize Object` 的 UV 合成和 GLB 写出仍然主要是 CPU
+
+如果你感觉最卡的是“点击保存”的那一下，优先检查两件事：
+
+1. 当前状态栏里保存结果是否显示 `bake=TORCH-CUDA`
+2. `torch.cuda.is_available()` 是否真的为 `True`
 
 如果你的机器压力比较大，可以先降低预览分辨率：
 

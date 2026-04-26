@@ -23,6 +23,7 @@ import sys
 from collections import defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
+from time import perf_counter
 from typing import Iterable
 
 import cv2
@@ -827,6 +828,7 @@ class MeshProjectionModel:
     extent: float
     texture_rgb: np.ndarray
     intersector: object
+    runtime_cache: dict = field(default_factory=dict, repr=False)
 
 
 @dataclass
@@ -1177,6 +1179,199 @@ def build_world_rays_for_pixels(
     return origins.astype(np.float32), dirs.astype(np.float32)
 
 
+def try_import_torch():
+    """按需导入 torch，不把它变成基础运行时依赖。"""
+    try:
+        import torch
+    except Exception:
+        return None
+    return torch
+
+
+def resolve_bake_backend(requested_backend: str) -> str:
+    """根据运行环境决定实际使用的 bake 后端。"""
+    backend = str(requested_backend or "auto").lower()
+    if backend == "cpu":
+        return "cpu"
+
+    torch = try_import_torch()
+    has_cuda = bool(torch is not None and torch.cuda.is_available())
+    if backend == "torch-cuda":
+        if torch is None:
+            raise RuntimeError(
+                "Bake backend 'torch-cuda' requires PyTorch to be installed."
+            )
+        if not has_cuda:
+            raise RuntimeError(
+                "Bake backend 'torch-cuda' requires a CUDA-capable NVIDIA GPU."
+            )
+        return "torch-cuda"
+
+    if backend == "auto" and has_cuda:
+        return "torch-cuda"
+    return "cpu"
+
+
+def get_torch_cuda_bake_cache(model: MeshProjectionModel, device: str):
+    """把网格三角形数据缓存到 CUDA，避免每次保存都重复上传。"""
+    torch = try_import_torch()
+    if torch is None:
+        raise RuntimeError("PyTorch is not installed.")
+
+    cache_key = ("torch-cuda-bake", str(device))
+    cache = model.runtime_cache.get(cache_key)
+    if cache is not None:
+        return cache
+
+    tri_vertices = model.vertices[model.faces]
+    tri_uv = model.uv[model.faces]
+    tri_v0 = torch.as_tensor(tri_vertices[:, 0, :], dtype=torch.float32, device=device)
+    edge1 = torch.as_tensor(
+        tri_vertices[:, 1, :] - tri_vertices[:, 0, :],
+        dtype=torch.float32,
+        device=device,
+    )
+    edge2 = torch.as_tensor(
+        tri_vertices[:, 2, :] - tri_vertices[:, 0, :],
+        dtype=torch.float32,
+        device=device,
+    )
+    tri_uv_t = torch.as_tensor(tri_uv, dtype=torch.float32, device=device)
+    cache = {
+        "tri_v0": tri_v0.contiguous(),
+        "edge1": edge1.contiguous(),
+        "edge2": edge2.contiguous(),
+        "tri_uv": tri_uv_t.contiguous(),
+        "triangle_count": int(tri_vertices.shape[0]),
+    }
+    model.runtime_cache[cache_key] = cache
+    return cache
+
+
+def intersect_mesh_rays_cpu(
+    model: MeshProjectionModel,
+    origins: np.ndarray,
+    dirs: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """使用当前 trimesh CPU intersector 求射线与网格的首次命中。"""
+    loc, idx_ray, idx_tri = model.intersector.intersects_location(
+        origins, dirs, multiple_hits=False
+    )
+    if len(idx_ray) == 0:
+        return (
+            np.empty((0,), dtype=np.int64),
+            np.empty((0,), dtype=np.int64),
+            np.empty((0, 2), dtype=np.float32),
+        )
+
+    import trimesh
+
+    tri_world = model.vertices[model.faces[idx_tri]]
+    bary = trimesh.triangles.points_to_barycentric(tri_world, loc).astype(np.float32)
+    tri_uv = model.uv[model.faces[idx_tri]]
+    uv_hit = np.sum(tri_uv * bary[:, :, None], axis=1).astype(np.float32)
+    return idx_ray.astype(np.int64), idx_tri.astype(np.int64), uv_hit
+
+
+def intersect_mesh_rays_torch_cuda(
+    model: MeshProjectionModel,
+    origins: np.ndarray,
+    dirs: np.ndarray,
+    max_pairs: int,
+    device: str = "cuda",
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """使用 PyTorch CUDA 对射线和三角形做批量相交。"""
+    torch = try_import_torch()
+    if torch is None:
+        raise RuntimeError("PyTorch is not installed.")
+    if not torch.cuda.is_available():
+        raise RuntimeError("CUDA is not available for PyTorch.")
+
+    cache = get_torch_cuda_bake_cache(model, device=device)
+    tri_v0 = cache["tri_v0"]
+    edge1 = cache["edge1"]
+    edge2 = cache["edge2"]
+    tri_uv = cache["tri_uv"]
+    tri_count = int(cache["triangle_count"])
+    if tri_count <= 0 or len(origins) == 0:
+        return (
+            np.empty((0,), dtype=np.int64),
+            np.empty((0,), dtype=np.int64),
+            np.empty((0, 2), dtype=np.float32),
+        )
+
+    max_pairs = max(int(max_pairs), tri_count)
+    rays_per_batch = max(1, int(max_pairs // max(tri_count, 1)))
+    eps = 1e-7
+
+    origins_t = torch.as_tensor(origins, dtype=torch.float32, device=device)
+    dirs_t = torch.as_tensor(dirs, dtype=torch.float32, device=device)
+
+    hit_ray_chunks: list[np.ndarray] = []
+    hit_tri_chunks: list[np.ndarray] = []
+    hit_uv_chunks: list[np.ndarray] = []
+
+    with torch.no_grad():
+        for start in range(0, int(origins_t.shape[0]), rays_per_batch):
+            end = min(start + rays_per_batch, int(origins_t.shape[0]))
+            o = origins_t[start:end]
+            d = dirs_t[start:end]
+
+            pvec = torch.linalg.cross(d[:, None, :], edge2[None, :, :], dim=-1)
+            det = torch.sum(edge1[None, :, :] * pvec, dim=-1)
+            valid = torch.abs(det) > eps
+            inv_det = torch.where(valid, 1.0 / det, torch.zeros_like(det))
+
+            tvec = o[:, None, :] - tri_v0[None, :, :]
+            u = torch.sum(tvec * pvec, dim=-1) * inv_det
+            valid = valid & (u >= 0.0) & (u <= 1.0)
+
+            qvec = torch.linalg.cross(tvec, edge1[None, :, :], dim=-1)
+            v = torch.sum(d[:, None, :] * qvec, dim=-1) * inv_det
+            valid = valid & (v >= 0.0) & ((u + v) <= 1.0)
+
+            t = torch.sum(edge2[None, :, :] * qvec, dim=-1) * inv_det
+            valid = valid & (t > eps)
+
+            t_masked = torch.where(valid, t, torch.full_like(t, float("inf")))
+            min_t, tri_idx = torch.min(t_masked, dim=1)
+            hit_mask = torch.isfinite(min_t)
+            if not bool(hit_mask.any()):
+                continue
+
+            ray_idx_local = torch.nonzero(hit_mask, as_tuple=False).squeeze(1)
+            tri_idx_hit = tri_idx[ray_idx_local]
+            u_hit = u[ray_idx_local, tri_idx_hit]
+            v_hit = v[ray_idx_local, tri_idx_hit]
+            w_hit = 1.0 - u_hit - v_hit
+
+            uv_tri = tri_uv[tri_idx_hit]
+            uv_hit = (
+                uv_tri[:, 0, :] * w_hit[:, None]
+                + uv_tri[:, 1, :] * u_hit[:, None]
+                + uv_tri[:, 2, :] * v_hit[:, None]
+            )
+
+            hit_ray_chunks.append(
+                (ray_idx_local + start).detach().cpu().numpy().astype(np.int64)
+            )
+            hit_tri_chunks.append(tri_idx_hit.detach().cpu().numpy().astype(np.int64))
+            hit_uv_chunks.append(uv_hit.detach().cpu().numpy().astype(np.float32))
+
+    if not hit_ray_chunks:
+        return (
+            np.empty((0,), dtype=np.int64),
+            np.empty((0,), dtype=np.int64),
+            np.empty((0, 2), dtype=np.float32),
+        )
+
+    return (
+        np.concatenate(hit_ray_chunks, axis=0),
+        np.concatenate(hit_tri_chunks, axis=0),
+        np.concatenate(hit_uv_chunks, axis=0),
+    )
+
+
 def bake_mesh_projection_to_uv(
     model: MeshProjectionModel,
     pose: MeshStickerPose,
@@ -1187,8 +1382,11 @@ def bake_mesh_projection_to_uv(
     write_opacity: float = 1.0,
     tmin: float | None = None,
     tmax: float | None = None,
+    bake_backend: str = "auto",
+    bake_max_pairs: int = 4000000,
 ) -> dict:
     """将视口中的贴纸通过射线投射烘焙到 UV 纹理空间。"""
+    total_start = perf_counter()
     vh = int(pose.render_height)
     vw = int(pose.render_width)
     sh, sw = source_rgb.shape[:2]
@@ -1235,9 +1433,27 @@ def bake_mesh_projection_to_uv(
     rays_used = int(len(px))
 
     origins, dirs = build_world_rays_for_pixels(pose, px, py)
-    loc, idx_ray, idx_tri = model.intersector.intersects_location(
-        origins, dirs, multiple_hits=False
-    )
+    backend_used = resolve_bake_backend(bake_backend)
+    intersection_start = perf_counter()
+    if backend_used == "torch-cuda":
+        torch = try_import_torch()
+        assert torch is not None
+        torch.cuda.synchronize()
+        idx_ray, idx_tri, uv_hit = intersect_mesh_rays_torch_cuda(
+            model=model,
+            origins=origins,
+            dirs=dirs,
+            max_pairs=int(bake_max_pairs),
+            device="cuda",
+        )
+        torch.cuda.synchronize()
+    else:
+        idx_ray, idx_tri, uv_hit = intersect_mesh_rays_cpu(
+            model=model,
+            origins=origins,
+            dirs=dirs,
+        )
+    intersection_ms = (perf_counter() - intersection_start) * 1000.0
     if len(idx_ray) == 0:
         raise ValueError("No mesh intersections from current camera/sticker pose")
 
@@ -1249,13 +1465,6 @@ def bake_mesh_projection_to_uv(
         if source_temp is not None
         else None
     )
-
-    import trimesh
-
-    tri_world = model.vertices[model.faces[idx_tri]]
-    bary = trimesh.triangles.points_to_barycentric(tri_world, loc).astype(np.float32)
-    tri_uv = model.uv[model.faces[idx_tri]]
-    uv_hit = np.sum(tri_uv * bary[:, :, None], axis=1)
 
     th, tw = model.texture_rgb.shape[:2]
     tx = np.clip(np.round(uv_hit[:, 0] * (tw - 1)).astype(np.int32), 0, tw - 1)
@@ -1286,11 +1495,13 @@ def bake_mesh_projection_to_uv(
         "mask": mask,
         "coverage_ratio": float(np.count_nonzero(mask) / mask.size),
         "stats": {
+            "bake_backend": backend_used,
             "candidate_full": candidate_full,
             "candidate_after_step": candidate_after_step,
             "candidate_valid_src": candidate_valid_src,
             "rays_used": rays_used,
             "hit_count": int(len(idx_ray)),
+            "intersection_ms": float(intersection_ms),
         },
     }
 
@@ -1326,6 +1537,7 @@ def bake_mesh_projection_to_uv(
                 "warped_max": auto_max,
             }
         )
+    out["stats"]["total_bake_ms"] = float((perf_counter() - total_start) * 1000.0)
     return out
 
 
@@ -1742,6 +1954,8 @@ def cmd_serve_web_ui(args: argparse.Namespace) -> None:
     cmd.extend(["--render-width", str(int(args.render_width))])
     cmd.extend(["--render-height", str(int(args.render_height))])
     cmd.extend(["--render-backend", args.render_backend])
+    cmd.extend(["--bake-backend", args.bake_backend])
+    cmd.extend(["--bake-max-pairs", str(int(args.bake_max_pairs))])
     cmd.extend(["--ray-step", str(int(args.ray_step))])
     cmd.extend(["--max-rays", str(int(args.max_rays))])
     cmd.extend(["--write-opacity", str(float(args.write_opacity))])
@@ -1892,6 +2106,18 @@ def build_parser() -> argparse.ArgumentParser:
         choices=["auto", "cpu", "pyrender"],
         default="auto",
         help="Preview renderer backend: auto tries pyrender/OpenGL first, then falls back to CPU",
+    )
+    p_web.add_argument(
+        "--bake-backend",
+        choices=["auto", "cpu", "torch-cuda"],
+        default="auto",
+        help="UV bake backend used when saving a frame: auto prefers PyTorch CUDA on NVIDIA, then falls back to CPU",
+    )
+    p_web.add_argument(
+        "--bake-max-pairs",
+        type=int,
+        default=4000000,
+        help="Maximum ray-triangle pairs per CUDA batch when using torch-cuda bake",
     )
     p_web.add_argument("--ray-step", type=int, default=2, help="Ray sampling step when saving a frame")
     p_web.add_argument(
