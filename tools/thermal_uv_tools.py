@@ -37,7 +37,6 @@ from pygltflib import (
     TextureInfo,
 )
 from scipy import ndimage
-from scipy.spatial import Delaunay
 
 
 def ensure_parent(path: Path) -> None:
@@ -274,126 +273,6 @@ def render_uv_wireframe(
         raise RuntimeError(f"Failed to write wireframe: {out_image}")
 
 
-def add_corner_anchors(
-    src_pts: np.ndarray,
-    dst_pts: np.ndarray,
-    src_shape: tuple[int, int],
-    dst_shape: tuple[int, int],
-) -> tuple[np.ndarray, np.ndarray]:
-    """为控制点添加四角锚点，减少外部区域失真。"""
-    sh, sw = src_shape
-    dh, dw = dst_shape
-    src_corners = np.array(
-        [[0, 0], [sw - 1, 0], [sw - 1, sh - 1], [0, sh - 1]], dtype=np.float32
-    )
-    dst_corners = np.array(
-        [[0, 0], [dw - 1, 0], [dw - 1, dh - 1], [0, dh - 1]], dtype=np.float32
-    )
-
-    src_aug = np.vstack([src_pts, src_corners])
-    dst_aug = np.vstack([dst_pts, dst_corners])
-    return src_aug, dst_aug
-
-
-def warp_triangle(
-    src: np.ndarray, dst: np.ndarray, t_src: np.ndarray, t_dst: np.ndarray
-) -> None:
-    """将源图单个三角形仿射映射到目标图对应三角形。"""
-    r1 = cv2.boundingRect(t_src)
-    r2 = cv2.boundingRect(t_dst)
-    x1, y1, w1, h1 = r1
-    x2, y2, w2, h2 = r2
-    if w1 <= 0 or h1 <= 0 or w2 <= 0 or h2 <= 0:
-        return
-
-    src_patch = src[y1 : y1 + h1, x1 : x1 + w1]
-    if src_patch.size == 0:
-        return
-
-    t1 = t_src - np.array([x1, y1], dtype=np.float32)
-    t2 = t_dst - np.array([x2, y2], dtype=np.float32)
-    mat = cv2.getAffineTransform(t1.astype(np.float32), t2.astype(np.float32))
-    warped = cv2.warpAffine(
-        src_patch,
-        mat,
-        (w2, h2),
-        flags=cv2.INTER_LINEAR,
-        borderMode=cv2.BORDER_REFLECT_101,
-    )
-
-    mask = np.zeros((h2, w2), dtype=np.float32)
-    cv2.fillConvexPoly(mask, np.round(t2).astype(np.int32), 1.0, lineType=cv2.LINE_AA)
-
-    region = dst[y2 : y2 + h2, x2 : x2 + w2]
-    if region.ndim == 2:
-        region *= 1.0 - mask
-        region += warped * mask
-    else:
-        m = mask[:, :, None]
-        region *= 1.0 - m
-        region += warped * m
-
-
-def piecewise_affine_warp(
-    src: np.ndarray,
-    src_points: Iterable[Iterable[float]],
-    dst_points: Iterable[Iterable[float]],
-    dst_size: tuple[int, int],
-    use_corner_anchors: bool = False,
-) -> np.ndarray:
-    """基于 Delaunay 三角剖分执行分片仿射变换。"""
-    dst_h, dst_w = dst_size
-    src_f = np.asarray(src, dtype=np.float32)
-
-    src_pts = np.asarray(list(src_points), dtype=np.float32)
-    dst_pts = np.asarray(list(dst_points), dtype=np.float32)
-    if src_pts.shape != dst_pts.shape or src_pts.shape[0] < 3:
-        raise ValueError("Need at least 3 matched points with same count")
-
-    if use_corner_anchors:
-        src_pts, dst_pts = add_corner_anchors(
-            src_pts, dst_pts, src_f.shape[:2], (dst_h, dst_w)
-        )
-    tri = Delaunay(dst_pts)
-
-    if src_f.ndim == 2:
-        dst = np.zeros((dst_h, dst_w), dtype=np.float32)
-    else:
-        dst = np.zeros((dst_h, dst_w, src_f.shape[2]), dtype=np.float32)
-
-    for simplex in tri.simplices:
-        t_src = src_pts[simplex]
-        t_dst = dst_pts[simplex]
-        warp_triangle(src_f, dst, t_src, t_dst)
-    return dst
-
-
-def homography_warp(
-    src: np.ndarray,
-    src_points: Iterable[Iterable[float]],
-    dst_points: Iterable[Iterable[float]],
-    dst_size: tuple[int, int],
-) -> np.ndarray:
-    """使用单应矩阵将源图整体映射到目标尺寸。"""
-    dst_h, dst_w = dst_size
-    src_pts = np.asarray(list(src_points), dtype=np.float32)
-    dst_pts = np.asarray(list(dst_points), dtype=np.float32)
-    if src_pts.shape != dst_pts.shape or src_pts.shape[0] < 4:
-        raise ValueError("Homography needs at least 4 matched points")
-
-    h, _ = cv2.findHomography(src_pts, dst_pts, method=cv2.RANSAC)
-    if h is None:
-        raise ValueError("Homography estimation failed")
-    warped = cv2.warpPerspective(
-        np.asarray(src, dtype=np.float32),
-        h,
-        (dst_w, dst_h),
-        flags=cv2.INTER_LINEAR,
-        borderMode=cv2.BORDER_REFLECT_101,
-    )
-    return warped
-
-
 @dataclass
 class StickerTransform:
     """贴纸运动参数。"""
@@ -486,21 +365,6 @@ def convert_csv_to_image_bundle(
     return meta
 
 
-def cmd_csv2image(args: argparse.Namespace) -> None:
-    """处理单个 CSV 到图像/数组输出。"""
-    info = convert_csv_to_image_bundle(
-        csv_path=Path(args.csv),
-        out_dir=Path(args.out_dir),
-        stem=args.stem,
-        tmin=args.tmin,
-        tmax=args.tmax,
-    )
-    print(f"Saved: {info['temperature_npy']}")
-    print(f"Saved: {info['temperature_norm_png']}")
-    print(f"Saved: {info['temperature_turbo_png']}")
-    print(f"Saved: {info['meta_json']}")
-
-
 def cmd_batch_csv2image(args: argparse.Namespace) -> None:
     """批量处理 CSV 到图像/数组输出。"""
     csv_dir = Path(args.csv_dir)
@@ -579,28 +443,6 @@ def load_rgb_image(path: Path) -> np.ndarray:
     if img_bgr is None:
         raise RuntimeError(f"Cannot read image: {path}")
     return cv2.cvtColor(img_bgr, cv2.COLOR_BGR2RGB)
-
-
-def warp_with_method(
-    image: np.ndarray,
-    src_points: Iterable[Iterable[float]],
-    dst_points: Iterable[Iterable[float]],
-    dst_size: tuple[int, int],
-    method: str,
-    use_corner_anchors: bool = False,
-) -> np.ndarray:
-    """按指定方法执行图像几何变换。"""
-    if method == "piecewise":
-        return piecewise_affine_warp(
-            image,
-            src_points,
-            dst_points,
-            dst_size,
-            use_corner_anchors=use_corner_anchors,
-        )
-    if method == "homography":
-        return homography_warp(image, src_points, dst_points, dst_size)
-    raise ValueError(f"Unsupported warp method: {method}")
 
 
 def get_thermal_stems(thermal_dir: Path) -> list[str]:
@@ -868,7 +710,7 @@ def filter_dataset_objects(
 
 
 def cmd_scan_dataset(args: argparse.Namespace) -> None:
-    """扫描数据集并输出 manifest，不打开任何旧窗口式 UI。"""
+    """扫描数据集并输出 manifest，不启动浏览器界面。"""
     data_root = Path(args.data_root)
     session_root = Path(args.session_root)
     models_root = Path(args.models_root) if args.models_root else None

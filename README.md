@@ -49,7 +49,7 @@ python3 -m pip install -r requirements.txt
 - `Flask`
 - `pygltflib`
 
-这里用的是 `opencv-python-headless`，因为旧的 OpenCV 窗口界面已经移除，现在只保留浏览器 UI，不需要安装带桌面窗口的 OpenCV。
+这里用的是 `opencv-python-headless`，因为项目的交互界面是浏览器 UI，不需要安装带桌面窗口的 OpenCV。
 
 ### 3. 验证环境是否正常
 
