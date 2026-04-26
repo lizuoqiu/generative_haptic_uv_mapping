@@ -3,8 +3,6 @@ from __future__ import annotations
 
 import argparse
 import base64
-import copy
-import json
 import threading
 from pathlib import Path
 from time import perf_counter
@@ -130,7 +128,6 @@ class PyrenderMeshPreviewRenderer:
         import trimesh
 
         self._lock = threading.Lock()
-        self._pyrender = pyrender
         self.viewport_width = int(width)
         self.viewport_height = int(height)
 
@@ -1736,7 +1733,6 @@ def create_app(service: DatasetCanvasService) -> Flask:
                     "object_filter": service.args.object_filter,
                     "start_object": service.args.start_object,
                     "only_with_model": service.args.only_with_model,
-                    "render_backend": service.args.render_backend,
                 },
             }
         )
