@@ -16,29 +16,24 @@
 
 - Python `3.10` 及以上
 - 已验证环境：Python `3.12.4`
-- 推荐在项目根目录使用虚拟环境
+- 推荐使用 `conda` 创建独立环境
 
-### 1. 创建并进入虚拟环境
+### 1. 创建并进入 conda 环境
 
-macOS / Linux:
+推荐直接创建一个新环境，例如：
 
 ```bash
-python3 -m venv .venv
-source .venv/bin/activate
+conda create -n thermal-uv python=3.12
+conda activate thermal-uv
 ```
 
-Windows PowerShell:
-
-```powershell
-py -3 -m venv .venv
-.venv\Scripts\Activate.ps1
-```
+如果你希望和当前验证环境更一致，可以直接用 `python=3.12`。
 
 ### 2. 安装依赖
 
 ```bash
-python3 -m pip install --upgrade pip
-python3 -m pip install -r requirements.txt
+python -m pip install --upgrade pip
+python -m pip install -r requirements.txt
 ```
 
 当前项目会用到这些核心包：
@@ -351,17 +346,11 @@ runs/dataset_sessions/<collection>/<object>/final/<object>_white_thermal.glb
 
 ### 1. 命令找不到 `cv2` 或 `flask`
 
-通常是虚拟环境没有激活，或者依赖没有安装完整。重新执行：
+通常是 `conda` 环境没有激活，或者依赖没有安装完整。重新执行：
 
 ```bash
-source .venv/bin/activate
-python3 -m pip install -r requirements.txt
-```
-
-Windows 则先执行：
-
-```powershell
-.venv\Scripts\Activate.ps1
+conda activate thermal-uv
+python -m pip install -r requirements.txt
 ```
 
 ### 2. 浏览器打不开页面
