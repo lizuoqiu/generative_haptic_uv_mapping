@@ -5,7 +5,9 @@ import argparse
 import base64
 import copy
 import json
+import threading
 from pathlib import Path
+from time import perf_counter
 
 import cv2
 import numpy as np
@@ -25,6 +27,7 @@ from thermal_uv_tools import (
     load_optional_rgb_image,
     load_rgb_image,
     make_placeholder_rgb,
+    orbit_camera_vectors,
     prepare_dataset_object_texture,
     render_mesh_preview,
     render_sticker_overlay,
@@ -45,6 +48,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--port", type=int, default=8501)
     parser.add_argument("--render-width", type=int, default=960)
     parser.add_argument("--render-height", type=int, default=640)
+    parser.add_argument(
+        "--render-backend",
+        choices=["auto", "cpu", "pyrender"],
+        default="auto",
+        help="Preview renderer backend: auto tries pyrender/OpenGL first, then falls back to CPU",
+    )
     parser.add_argument("--ray-step", type=int, default=2)
     parser.add_argument("--max-rays", type=int, default=120000)
     parser.add_argument("--write-opacity", type=float, default=1.0)
@@ -103,6 +112,76 @@ def payload_to_pose(payload: dict, render_width: int, render_height: int) -> Mes
     )
 
 
+class PyrenderMeshPreviewRenderer:
+    def __init__(self, model: MeshProjectionModel, width: int, height: int):
+        import pyrender
+        import trimesh
+
+        self._lock = threading.Lock()
+        self._pyrender = pyrender
+        self.viewport_width = int(width)
+        self.viewport_height = int(height)
+
+        uv = model.uv
+        img = model.texture_rgb
+        ih, iw = img.shape[:2]
+        xs = np.clip(np.round(uv[:, 0] * (iw - 1)).astype(np.int32), 0, iw - 1)
+        ys = np.clip(np.round((1.0 - uv[:, 1]) * (ih - 1)).astype(np.int32), 0, ih - 1)
+        vertex_colors = img[ys, xs]
+
+        mesh_tm = trimesh.Trimesh(
+            vertices=model.vertices,
+            faces=model.faces,
+            vertex_colors=vertex_colors,
+            process=False,
+        )
+        scene = pyrender.Scene(
+            bg_color=[18.0 / 255.0, 18.0 / 255.0, 18.0 / 255.0, 1.0],
+            ambient_light=[0.18, 0.18, 0.18],
+        )
+        scene.add(pyrender.Mesh.from_trimesh(mesh_tm, smooth=False))
+
+        camera = pyrender.PerspectiveCamera(
+            yfov=np.deg2rad(45.0),
+            aspectRatio=float(self.viewport_width) / float(self.viewport_height),
+        )
+        self.camera = camera
+        self.camera_node = scene.add(camera, pose=np.eye(4, dtype=np.float32))
+        light = pyrender.DirectionalLight(color=np.ones(3, dtype=np.float32), intensity=3.0)
+        self.light_node = scene.add(light, pose=np.eye(4, dtype=np.float32))
+        self.scene = scene
+        self.renderer = pyrender.OffscreenRenderer(
+            viewport_width=self.viewport_width,
+            viewport_height=self.viewport_height,
+        )
+
+    def render(self, pose: MeshStickerPose) -> np.ndarray:
+        if int(pose.render_width) != self.viewport_width or int(pose.render_height) != self.viewport_height:
+            raise ValueError("Pyrender preview renderer viewport does not match pose size")
+
+        cam_pos, right, up, forward = orbit_camera_vectors(pose)
+        cam_pose = np.eye(4, dtype=np.float32)
+        cam_pose[:3, 0] = right
+        cam_pose[:3, 1] = up
+        cam_pose[:3, 2] = -forward
+        cam_pose[:3, 3] = cam_pos
+
+        with self._lock:
+            self.camera.yfov = np.deg2rad(float(pose.camera_fov_deg))
+            self.scene.set_pose(self.camera_node, cam_pose)
+            self.scene.set_pose(self.light_node, cam_pose)
+            color, _ = self.renderer.render(self.scene)
+        if color.ndim == 3 and color.shape[2] > 3:
+            return color[:, :, :3].copy()
+        return color.copy()
+
+    def close(self) -> None:
+        with self._lock:
+            if self.renderer is not None:
+                self.renderer.delete()
+                self.renderer = None
+
+
 class DatasetCanvasService:
     def __init__(self, args: argparse.Namespace):
         self.args = args
@@ -111,6 +190,8 @@ class DatasetCanvasService:
         self.session_root.mkdir(parents=True, exist_ok=True)
         self.models_root = Path(args.models_root) if args.models_root else None
         self.model_cache: dict[str, tuple[MeshProjectionModel, Path]] = {}
+        self.preview_renderer_cache: dict[tuple[str, int, int], PyrenderMeshPreviewRenderer] = {}
+        self.preview_renderer_failures: dict[tuple[str, int, int], str] = {}
         self.view_stems_cache: dict[str, list[str]] = {}
         self.view_rgb_paths_cache: dict[str, list[Path]] = {}
         self.frame_asset_cache: dict[tuple[str, str, int], dict] = {}
@@ -118,6 +199,13 @@ class DatasetCanvasService:
         self.refresh()
 
     def refresh(self) -> None:
+        for renderer in self.preview_renderer_cache.values():
+            try:
+                renderer.close()
+            except Exception:
+                pass
+        self.preview_renderer_cache.clear()
+        self.preview_renderer_failures.clear()
         self.objects = discover_dataset_objects(
             data_root=self.data_root,
             session_root=self.session_root,
@@ -227,6 +315,61 @@ class DatasetCanvasService:
             )
         return self.model_cache[cache_key]
 
+    def render_mesh_view(self, obj, model: MeshProjectionModel, pose: MeshStickerPose) -> tuple[np.ndarray, dict]:
+        requested = str(self.args.render_backend)
+        preview_ms = 0.0
+        fallback_reason = None
+        key = None
+
+        if requested in ("auto", "pyrender") and obj.model_path is not None:
+            key = (
+                str(obj.model_path.resolve()),
+                int(pose.render_width),
+                int(pose.render_height),
+            )
+            if key in self.preview_renderer_failures:
+                fallback_reason = self.preview_renderer_failures[key]
+            else:
+                try:
+                    renderer = self.preview_renderer_cache.get(key)
+                    if renderer is None:
+                        renderer = PyrenderMeshPreviewRenderer(
+                            model=model,
+                            width=int(pose.render_width),
+                            height=int(pose.render_height),
+                        )
+                        self.preview_renderer_cache[key] = renderer
+                    t0 = perf_counter()
+                    image = renderer.render(pose)
+                    preview_ms = (perf_counter() - t0) * 1000.0
+                    return image, {
+                        "requested": requested,
+                        "active": "pyrender",
+                        "preview_ms": preview_ms,
+                        "fallback_reason": None,
+                    }
+                except Exception as exc:
+                    fallback_reason = f"{type(exc).__name__}: {exc}"
+                    self.preview_renderer_failures[key] = fallback_reason
+                    renderer = self.preview_renderer_cache.pop(key, None)
+                    if renderer is not None:
+                        try:
+                            renderer.close()
+                        except Exception:
+                            pass
+                    if requested == "pyrender":
+                        raise RuntimeError(f"Pyrender preview backend failed: {fallback_reason}") from exc
+
+        t0 = perf_counter()
+        image = render_mesh_preview(model, pose)
+        preview_ms = (perf_counter() - t0) * 1000.0
+        return image, {
+            "requested": requested,
+            "active": "cpu",
+            "preview_ms": preview_ms,
+            "fallback_reason": fallback_reason,
+        }
+
     def build_context(
         self,
         object_id: str,
@@ -274,6 +417,12 @@ class DatasetCanvasService:
             ["No saved projection for this frame yet."],
         )
         uv_preview_data_url = rgb_to_data_url(uv_preview)
+        render_info = {
+            "requested": str(self.args.render_backend),
+            "active": None,
+            "preview_ms": None,
+            "fallback_reason": None,
+        }
 
         if model_ready:
             try:
@@ -311,7 +460,7 @@ class DatasetCanvasService:
                 )
             pose.render_width = int(self.args.render_width)
             pose.render_height = int(self.args.render_height)
-            mesh_view = render_mesh_preview(model, pose)
+            mesh_view, render_info = self.render_mesh_view(obj, model, pose)
             _, overlay_view, _ = render_sticker_overlay(
                 source_rgb, mesh_view, pose.as_sticker()
             )
@@ -357,6 +506,7 @@ class DatasetCanvasService:
                 "matched_rgb": frame_assets["matched_rgb_data_url"],
                 "uv_preview": uv_preview_data_url,
             },
+            "render": render_info,
         }
 
     def save_frame(
@@ -751,6 +901,8 @@ INDEX_HTML = """<!doctype html>
         <div class="metric"><span class="label">Views</span><span id="metricViews" class="value">-</span></div>
         <div class="metric"><span class="label">Frames</span><span id="metricFrames" class="value">-</span></div>
         <div class="metric"><span class="label">Saved Frames</span><span id="metricSaved" class="value">-</span></div>
+        <div class="metric"><span class="label">Preview Backend</span><span id="metricBackend" class="value">-</span></div>
+        <div class="metric"><span class="label">Preview Time</span><span id="metricPreviewMs" class="value">-</span></div>
       </div>
       <div id="statusBox" class="status">Loading dataset...</div>
       <div class="status">
@@ -1053,11 +1205,14 @@ INDEX_HTML = """<!doctype html>
         <span class="chip">View: ${data.view.role} / ${data.view.name}</span>
         <span class="chip">Frame: ${frame.stem} (${frame.index + 1}/${frame.count})</span>
         <span class="chip">Model: ${data.model_ready ? "Ready" : "Missing"}</span>
+        <span class="chip">Preview: ${(data.render.active || "none").toUpperCase()}${data.render.preview_ms != null ? ` · ${data.render.preview_ms.toFixed(1)} ms` : ""}</span>
       `;
       document.getElementById("metricObjects").textContent = String(appState.filteredObjects.length);
       document.getElementById("metricViews").textContent = String(currentObject().views.length);
       document.getElementById("metricFrames").textContent = String(frame.count);
       document.getElementById("metricSaved").textContent = String(obj.saved_frames);
+      document.getElementById("metricBackend").textContent = (data.render.active || "-").toUpperCase();
+      document.getElementById("metricPreviewMs").textContent = data.render.preview_ms != null ? `${data.render.preview_ms.toFixed(1)} ms` : "-";
       thermalCaption.textContent = `${frame.stem} (${frame.index + 1}/${frame.count})`;
       pathsBox.textContent = JSON.stringify(data.paths, null, 2);
     }
@@ -1167,7 +1322,10 @@ INDEX_HTML = """<!doctype html>
         document.getElementById("saveNextBtn").disabled = !data.model_ready;
         document.getElementById("resetBtn").disabled = !data.model_ready;
         document.getElementById("finalizeBtn").disabled = !data.object.has_model;
-        status("Preview ready. Mouse and keyboard are both active.", "success");
+        const backend = (data.render.active || "none").toUpperCase();
+        const previewMs = data.render.preview_ms != null ? `${data.render.preview_ms.toFixed(1)} ms` : "? ms";
+        const fallback = data.render.fallback_reason ? ` CPU fallback after ${data.render.fallback_reason}.` : "";
+        status(`Preview ready via ${backend} (${previewMs}). Mouse and keyboard are both active.${fallback}`, "success");
       } catch (err) {
         status(err.message, "error");
       }
@@ -1558,6 +1716,7 @@ def create_app(service: DatasetCanvasService) -> Flask:
                     "object_filter": service.args.object_filter,
                     "start_object": service.args.start_object,
                     "only_with_model": service.args.only_with_model,
+                    "render_backend": service.args.render_backend,
                 },
             }
         )

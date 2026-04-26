@@ -3,3 +3,5 @@ scipy>=1.11
 opencv-python-headless>=4.10
 Flask>=3.0
 pygltflib>=1.16
+pyglet<2
+pyrender>=0.1.45

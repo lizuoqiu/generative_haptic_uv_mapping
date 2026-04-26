@@ -48,8 +48,12 @@ python3 -m pip install -r requirements.txt
 - `opencv-python-headless`
 - `Flask`
 - `pygltflib`
+- `pyglet`
+- `pyrender`
 
 这里用的是 `opencv-python-headless`，因为项目的交互界面是浏览器 UI，不需要安装带桌面窗口的 OpenCV。
+
+当前网页预览会优先尝试 `pyrender` 的 OpenGL 路径来加速 `Mesh Preview`。如果本机 OpenGL 环境不可用，工具会自动回退到 CPU 预览。
 
 ### 3. 验证环境是否正常
 
@@ -149,6 +153,21 @@ python3 tools/thermal_uv_tools.py serve-web-ui \
   --models-root models
 ```
 
+如果你想强制指定预览后端，可以加：
+
+```bash
+--render-backend auto
+```
+
+可选值：
+
+- `auto`
+  先尝试 `pyrender` / OpenGL 预览，失败时自动回退到 CPU
+- `pyrender`
+  强制使用 `pyrender` 预览；如果本机 OpenGL 不可用会直接报错
+- `cpu`
+  始终使用当前的 CPU 预览路径
+
 如果你只想看某一类物体，可以加：
 
 ```bash
@@ -242,6 +261,14 @@ runs/dataset_sessions/<collection>/<object>/final/<object>_white_thermal.glb
 - `temperature_uv_filled.npy`
 - `temperature_uv_filled_turbo.png`
 
+说明：
+
+- 网页里每次点击 `Save Current Frame` 时，会先把当前帧烘焙成该帧自己的 `*_mesh_temperature.npy`
+- 点击 `Finalize Object` 时，会把这个对象 front/back 的所有已保存温度 UV 合并起来
+- 最后会直接生成白膜底材 + 热图层的双层 `GLB`
+
+也就是说，“贴完以后生成 UV mapping 和最终 GLB” 这一段已经串好了。
+
 ## 如果对象还没有模型
 
 没有模型时，这个对象仍然会出现在 GUI 里，方便你提前浏览数据集。
@@ -288,6 +315,13 @@ http://127.0.0.1:8501
 ### 4. 预览感觉卡
 
 当前预览仍然是 Python 后端渲染后再传到浏览器，不是纯前端 WebGL，所以性能主要吃 CPU。
+
+现在 `Mesh Preview` 会优先尝试 `pyrender` 的 OpenGL 预览后端；如果状态栏显示 `PYRENDER`，说明你已经在走这条较快的路径。
+
+但要注意：
+
+- 预览加速的是网页里的 `Mesh Preview`
+- 点击保存时的 mesh 射线投射和最终 UV 合成，当前仍然主要是 CPU 计算
 
 如果你的机器压力比较大，可以先降低预览分辨率：
 

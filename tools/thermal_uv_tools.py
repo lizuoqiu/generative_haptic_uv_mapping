@@ -1741,6 +1741,7 @@ def cmd_serve_web_ui(args: argparse.Namespace) -> None:
         cmd.append("--only-with-model")
     cmd.extend(["--render-width", str(int(args.render_width))])
     cmd.extend(["--render-height", str(int(args.render_height))])
+    cmd.extend(["--render-backend", args.render_backend])
     cmd.extend(["--ray-step", str(int(args.ray_step))])
     cmd.extend(["--max-rays", str(int(args.max_rays))])
     cmd.extend(["--write-opacity", str(float(args.write_opacity))])
@@ -1886,6 +1887,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_web.add_argument("--port", type=int, default=8501, help="Web UI port")
     p_web.add_argument("--render-width", type=int, default=960, help="3D preview width")
     p_web.add_argument("--render-height", type=int, default=640, help="3D preview height")
+    p_web.add_argument(
+        "--render-backend",
+        choices=["auto", "cpu", "pyrender"],
+        default="auto",
+        help="Preview renderer backend: auto tries pyrender/OpenGL first, then falls back to CPU",
+    )
     p_web.add_argument("--ray-step", type=int, default=2, help="Ray sampling step when saving a frame")
     p_web.add_argument(
         "--max-rays",
